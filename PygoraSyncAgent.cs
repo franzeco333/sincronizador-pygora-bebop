@@ -202,7 +202,7 @@ namespace PygoraTray
             {
                 if (!busy && File.Exists(Path.Combine(dir, "update.request"))) { ExitThread(); return; }
                 if (!busy && !String.IsNullOrWhiteSpace(pendingUpdatePath)) { StartPendingUpdate(); return; }
-                if (!busy && !updateCheckBusy && DateTime.UtcNow >= nextUpdateCheck) CheckForUpdates();
+                if (!busy && !updateCheckBusy && IsUpdateCheckWindow(DateTime.Now) && DateTime.UtcNow >= nextUpdateCheck) CheckForUpdates();
                 StartSync();
             };
             timer.Start();
@@ -409,7 +409,7 @@ namespace PygoraTray
         private void CheckForUpdates()
         {
             updateCheckBusy = true;
-            nextUpdateCheck = DateTime.UtcNow.AddHours(6);
+            nextUpdateCheck = NextUpdateCheckUtc(DateTime.Now);
             Task.Run(async delegate
             {
                 try
@@ -458,12 +458,28 @@ namespace PygoraTray
                 }
                 catch (Exception ex)
                 {
-                    nextUpdateCheck = DateTime.UtcNow.AddMinutes(30);
+                    nextUpdateCheck = NextUpdateCheckUtc(DateTime.Now);
                     Log("Actualización automática: " + ex);
                     Status("Error al buscar o instalar una actualización; se volverá a intentar.", false);
                 }
                 finally { updateCheckBusy = false; }
             });
+        }
+
+        private static bool IsUpdateCheckWindow(DateTime localTime)
+        {
+            return localTime.DayOfWeek >= DayOfWeek.Monday && localTime.DayOfWeek <= DayOfWeek.Friday &&
+                localTime.TimeOfDay >= new TimeSpan(8, 0, 0) && localTime.TimeOfDay < new TimeSpan(17, 30, 0);
+        }
+
+        private static DateTime NextUpdateCheckUtc(DateTime localTime)
+        {
+            DateTime next = localTime.AddMinutes(10);
+            if (IsUpdateCheckWindow(next)) return next.ToUniversalTime();
+            DateTime nextMorning = localTime.Date.AddDays(1);
+            while (nextMorning.DayOfWeek == DayOfWeek.Saturday || nextMorning.DayOfWeek == DayOfWeek.Sunday)
+                nextMorning = nextMorning.AddDays(1);
+            return nextMorning.AddHours(8).ToUniversalTime();
         }
 
         private void StartPendingUpdate()
