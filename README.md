@@ -15,7 +15,7 @@ El sincronizador se registra para iniciar al entrar a Windows y queda accesible 
 En Windows con .NET Framework instalado, ejecuta:
 
 ```powershell
-./build.ps1 -Version 1.0.1
+./build.ps1 -Version 1.0.2
 ```
 
 El ejecutable y el checksum quedan en `dist/`. Para publicar una versión, actualiza la versión de la aplicación, crea una etiqueta `vX.Y.Z` y súbela. GitHub Actions compila el ejecutable y lo adjunta al release.

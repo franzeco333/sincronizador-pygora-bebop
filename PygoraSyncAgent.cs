@@ -171,6 +171,7 @@ namespace PygoraTray
         private DateTime nextUpdateCheck = DateTime.MinValue;
         private bool updateCheckBusy;
         private volatile string pendingUpdatePath;
+        private DateTime lastTransferReport = DateTime.MinValue;
 
         public TrayApp()
         {
@@ -760,6 +761,47 @@ namespace PygoraTray
             foreach (string name in createLocal) Directory.CreateDirectory(Path.Combine(cfg.folderPath, name.Replace('/', Path.DirectorySeparatorChar)));
         }
 
+        private sealed class ProgressStreamContent : HttpContent
+        {
+            private readonly Stream source;
+            private readonly long length;
+            private readonly Action<long, long> progress;
+            public ProgressStreamContent(Stream source, long length, Action<long, long> progress)
+            {
+                this.source = source; this.length = length; this.progress = progress;
+                Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+            }
+            protected override async Task SerializeToStreamAsync(Stream target, TransportContext context)
+            {
+                byte[] buffer = new byte[256 * 1024]; long sent = 0; DateTime last = DateTime.MinValue; int read;
+                while ((read = await source.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
+                {
+                    await target.WriteAsync(buffer, 0, read).ConfigureAwait(false); sent += read;
+                    if ((DateTime.UtcNow - last).TotalMilliseconds >= 400 || sent >= length) { progress(sent, length); last = DateTime.UtcNow; }
+                }
+                progress(sent, length);
+            }
+            protected override bool TryComputeLength(out long value) { value = length; return true; }
+        }
+
+        private void ReportTransferProgress(string name, string direction, long transferred, long total, bool done = false, bool cancelled = false)
+        {
+            if (cfg == null || String.IsNullOrWhiteSpace(cfg.cloudId) || String.IsNullOrWhiteSpace(cfg.token)) return;
+            if (!done && !cancelled && (DateTime.UtcNow - lastTransferReport).TotalMilliseconds < 900) return;
+            lastTransferReport = DateTime.UtcNow;
+            try
+            {
+                string url = Api("/api/clouds/" + Uri.EscapeDataString(cfg.cloudId) + "/transfers");
+                using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, url))
+                {
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", cfg.token);
+                    req.Content = new StringContent(json.Serialize(new { name = name, direction = direction, received = transferred, total = total, done = done, cancelled = cancelled }), Encoding.UTF8, "application/json");
+                    using (HttpResponseMessage response = http.SendAsync(req).GetAwaiter().GetResult()) { }
+                }
+            }
+            catch { }
+        }
+
         private void Upload(LocalFile file, bool replace)
         {
             Status("Subiendo " + Path.GetFileName(file.name) + "…", false);
@@ -771,26 +813,28 @@ namespace PygoraTray
                     using (HttpRequestMessage req = new HttpRequestMessage(replace ? HttpMethod.Put : HttpMethod.Post, Api(route)))
                     using (FileStream stream = new FileStream(file.path, FileMode.Open, FileAccess.Read, FileShare.Read))
                     {
-                        req.Content = new StreamContent(stream);
-                        req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+                        req.Content = new ProgressStreamContent(stream, file.size, delegate(long sent, long total) { ShowUploadProgress(file.name, sent, total); });
                         req.Headers.Add("X-File-Last-Modified", file.modified.ToString());
                         if (replace) req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", cfg.token);
                         using (HttpResponseMessage res = http.SendAsync(req).GetAwaiter().GetResult()) res.EnsureSuccessStatusCode();
                     }
+                    ReportTransferProgress(file.name, "upload", file.size, file.size, true);
+                    CloseDownloadProgress();
+                    Status("Archivo enviado: " + file.name, true);
                     return;
                 }
                 catch (HttpRequestException ex)
                 {
-                    if (pendingWizard) return;
-                    if (!replace && ex.Message.IndexOf("409", StringComparison.OrdinalIgnoreCase) >= 0 && RemoteAlreadyHas(file)) return;
-                    if (attempt >= 4) throw;
+                    if (pendingWizard) { ReportTransferProgress(file.name, "upload", 0, file.size, false, true); CloseDownloadProgress(); return; }
+                    if (!replace && ex.Message.IndexOf("409", StringComparison.OrdinalIgnoreCase) >= 0 && RemoteAlreadyHas(file)) { ReportTransferProgress(file.name, "upload", file.size, file.size, true); CloseDownloadProgress(); return; }
+                    if (attempt >= 4) { ReportTransferProgress(file.name, "upload", 0, file.size, false, true); CloseDownloadProgress(); throw; }
                     Status("Conexión interrumpida al subir " + Path.GetFileName(file.name) + "; reintentando…", false);
                     Thread.Sleep(attempt * 2000);
                 }
                 catch (Exception ex)
                 {
-                    if (pendingWizard) return;
-                    if (!IsRetryableTransferError(ex) || attempt >= 4) throw;
+                    if (pendingWizard) { ReportTransferProgress(file.name, "upload", 0, file.size, false, true); CloseDownloadProgress(); return; }
+                    if (!IsRetryableTransferError(ex) || attempt >= 4) { ReportTransferProgress(file.name, "upload", 0, file.size, false, true); CloseDownloadProgress(); throw; }
                     Status("Conexión interrumpida al subir " + Path.GetFileName(file.name) + "; reintentando…", false);
                     Thread.Sleep(attempt * 2000);
                 }
@@ -804,13 +848,14 @@ namespace PygoraTray
             string temp = target + ".pygora-tmp";
             for (int attempt = 1; ; attempt++)
             {
+                long expected = -1;
                 try
                 {
                     using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, Api("/api/files/" + Uri.EscapeDataString(file.id) + "?cloud=" + Uri.EscapeDataString(cfg.cloudId))))
                     using (HttpResponseMessage response = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult())
                     {
                         response.EnsureSuccessStatusCode();
-                        long expected = response.Content.Headers.ContentLength ?? -1;
+                        expected = response.Content.Headers.ContentLength ?? -1;
                         ShowDownloadProgress(file.name, 0, expected, false);
                         using (Stream input = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
                         using (FileStream output = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024, true))
@@ -823,7 +868,7 @@ namespace PygoraTray
                             {
                                 output.Write(buffer, 0, read);
                                 copied += read;
-                                if ((DateTime.Now - lastUpdate).TotalMilliseconds >= 300 || copied == expected)
+                                if ((DateTime.Now - lastUpdate).TotalMilliseconds >= 500 || copied == expected)
                                 {
                                     ShowDownloadProgress(file.name, copied, expected, false);
                                     lastUpdate = DateTime.Now;
@@ -834,6 +879,7 @@ namespace PygoraTray
                     }
                     if (File.Exists(target)) { try { File.Replace(temp, target, null); } catch { File.Delete(target); File.Move(temp, target); } } else File.Move(temp, target);
                     File.SetLastWriteTimeUtc(target, DateTimeOffset.FromUnixTimeMilliseconds((long)file.uploadedAt).UtcDateTime);
+                    ReportTransferProgress(file.name, "download", expected, expected, true);
                     CloseDownloadProgress();
                     Status("Archivo recibido: " + file.name, true);
                     return;
@@ -841,8 +887,8 @@ namespace PygoraTray
                 catch (Exception ex)
                 {
                     try { if (File.Exists(temp)) File.Delete(temp); } catch { }
-                    if (pendingWizard) { CloseDownloadProgress(); return; }
-                    if (!IsRetryableTransferError(ex) || attempt >= 4) { CloseDownloadProgress(); throw; }
+                    if (pendingWizard) { ReportTransferProgress(file.name, "download", 0, expected, false, true); CloseDownloadProgress(); return; }
+                    if (!IsRetryableTransferError(ex) || attempt >= 4) { ReportTransferProgress(file.name, "download", 0, expected, false, true); CloseDownloadProgress(); throw; }
                     ShowDownloadProgress(file.name, 0, -1, true);
                     Status("Conexión interrumpida al descargar " + Path.GetFileName(file.name) + "; reintentando…", false);
                     Thread.Sleep(attempt * 2000);
@@ -869,6 +915,7 @@ namespace PygoraTray
 
         private void ShowDownloadProgress(string name, long received, long total, bool retrying)
         {
+            ReportTransferProgress(name, "download", received, total);
             Action update = delegate
             {
                 if (transferProgressWindow == null || transferProgressWindow.IsDisposed)
@@ -897,7 +944,26 @@ namespace PygoraTray
                     else transferProgressBar.Style = ProgressBarStyle.Marquee;
                 }
                 if (!transferProgressWindow.Visible) transferProgressWindow.Show();
-                transferProgressWindow.BringToFront();
+            };
+            if (ui.InvokeRequired) ui.Invoke(update); else update();
+        }
+
+        private void ShowUploadProgress(string name, long sent, long total)
+        {
+            ReportTransferProgress(name, "upload", sent, total);
+            Action update = delegate
+            {
+                if (transferProgressWindow == null || transferProgressWindow.IsDisposed)
+                {
+                    transferProgressWindow = new Form { Text = "Sincronización de Pygora", FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(440, 112), MinimizeBox = false, MaximizeBox = false, ControlBox = false, ShowInTaskbar = false, TopMost = false };
+                    transferProgressLabel = new Label { Left = 18, Top = 17, Width = 404, Height = 34, AutoEllipsis = true, TextAlign = System.Drawing.ContentAlignment.MiddleLeft };
+                    transferProgressBar = new ProgressBar { Left = 18, Top = 62, Width = 404, Height = 24, Minimum = 0, Maximum = 1000, Style = ProgressBarStyle.Continuous };
+                    transferProgressWindow.Controls.Add(transferProgressLabel); transferProgressWindow.Controls.Add(transferProgressBar);
+                }
+                transferProgressLabel.Text = total > 0 ? "Subiendo “" + Path.GetFileName(name) + "” · " + FormatBytes(sent) + " de " + FormatBytes(total) : "Subiendo “" + Path.GetFileName(name) + "”…";
+                transferProgressBar.Style = total > 0 ? ProgressBarStyle.Continuous : ProgressBarStyle.Marquee;
+                if (total > 0) transferProgressBar.Value = (int)Math.Max(0, Math.Min(1000, sent * 1000 / total));
+                if (!transferProgressWindow.Visible) transferProgressWindow.Show();
             };
             if (ui.InvokeRequired) ui.Invoke(update); else update();
         }
