@@ -153,6 +153,8 @@ namespace PygoraTray
         private readonly ContextMenuStrip menu = new ContextMenuStrip();
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         private readonly ToolStripMenuItem statusItem = new ToolStripMenuItem("Estado: iniciando") { Enabled = false };
+        private readonly ToolStripMenuItem versionItem = new ToolStripMenuItem("Sincronizador instalado · v" + Program.AgentVersion) { Enabled = false };
+        private readonly ToolStripMenuItem updateItem = new ToolStripMenuItem("Buscar actualización");
         private readonly ToolStripMenuItem pauseItem = new ToolStripMenuItem("Pausar sincronización");
         private readonly ToolStripMenuItem folderItem = new ToolStripMenuItem("Abrir carpeta de destino") { Enabled = false };
         private readonly ToolStripMenuItem setupItem = new ToolStripMenuItem("Configurar sincronización paso a paso");
@@ -179,13 +181,21 @@ namespace PygoraTray
             http.DefaultRequestHeaders.UserAgent.ParseAdd("PygoraSyncAgent/" + Program.AgentVersion);
             http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
             IntPtr h = ui.Handle;
-            menu.Items.Add("Abrir Pygora", null, delegate { OpenPage(); });
+            menu.Items.Add("Abrir Pygora (v1.0.3)", null, delegate { OpenPage(); });
+            menu.Items.Add(versionItem);
             folderItem.Click += delegate { OpenDestinationFolder(); };
             menu.Items.Add(folderItem);
             menu.Items.Add(statusItem);
             menu.Items.Add(new ToolStripSeparator());
             setupItem.Click += delegate { RunSyncWizard(); };
             menu.Items.Add(setupItem);
+            updateItem.Click += delegate
+            {
+                if (!String.IsNullOrWhiteSpace(pendingUpdatePath)) { StartPendingUpdate(); return; }
+                if (updateCheckBusy) return;
+                CheckForUpdates(true);
+            };
+            menu.Items.Add(updateItem);
             logItem.Click += delegate { OpenLog(); };
             menu.Items.Add(logItem);
             menu.Items.Add(new ToolStripSeparator());
@@ -203,7 +213,7 @@ namespace PygoraTray
             {
                 if (!busy && File.Exists(Path.Combine(dir, "update.request"))) { ExitThread(); return; }
                 if (!busy && !String.IsNullOrWhiteSpace(pendingUpdatePath)) { StartPendingUpdate(); return; }
-                if (!busy && !updateCheckBusy && IsUpdateCheckWindow(DateTime.Now) && DateTime.UtcNow >= nextUpdateCheck) CheckForUpdates();
+                if (!busy && !updateCheckBusy && IsUpdateCheckWindow(DateTime.Now) && DateTime.UtcNow >= nextUpdateCheck) CheckForUpdates(false);
                 StartSync();
             };
             timer.Start();
@@ -407,9 +417,10 @@ namespace PygoraTray
             }
         }
 
-        private void CheckForUpdates()
+        private void CheckForUpdates(bool manual)
         {
             updateCheckBusy = true;
+            if (manual) updateItem.Text = "Buscando actualización…";
             nextUpdateCheck = NextUpdateCheckUtc(DateTime.Now);
             Task.Run(async delegate
             {
@@ -418,15 +429,23 @@ namespace PygoraTray
                     string releaseUrl = "https://api.github.com/repos/" + Program.GitHubOwner + "/" + Program.GitHubRepository + "/releases/latest";
                     using (HttpResponseMessage response = await http.GetAsync(releaseUrl).ConfigureAwait(false))
                     {
-                        if (response.StatusCode == HttpStatusCode.NotFound) return;
+                        if (response.StatusCode == HttpStatusCode.NotFound)
+                        {
+                            if (manual) { SetUpdateMenuText("Buscar actualización"); Status("No hay una versión publicada para actualizar.", true); }
+                            return;
+                        }
                         response.EnsureSuccessStatusCode();
                         GitHubRelease release = json.Deserialize<GitHubRelease>(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
                         Version latest;
-                        if (release == null || !Version.TryParse((release.tag_name ?? "").TrimStart('v', 'V'), out latest) || latest <= new Version(Program.AgentVersion)) return;
+                        if (release == null || !Version.TryParse((release.tag_name ?? "").TrimStart('v', 'V'), out latest) || latest <= new Version(Program.AgentVersion))
+                        {
+                            if (manual) { SetUpdateMenuText("Buscar actualización"); Status("El sincronizador está actualizado · v" + Program.AgentVersion, true); }
+                            return;
+                        }
                         GitHubReleaseAsset[] assets = release.assets ?? new GitHubReleaseAsset[0];
                         GitHubReleaseAsset binary = assets.FirstOrDefault(x => String.Equals(x.name, "PygoraSyncAgent.exe", StringComparison.OrdinalIgnoreCase));
                         if (binary == null || String.IsNullOrWhiteSpace(binary.browser_download_url)) throw new Exception("El release no contiene PygoraSyncAgent.exe.");
-                        Status("Hay una actualización del sincronizador; se instalará ahora…", true);
+                        if (!manual) Status("Hay una actualización del sincronizador; se instalará ahora…", true);
                         string downloaded = Path.Combine(dir, "PygoraSyncAgent-update-" + latest + ".exe");
                         using (HttpResponseMessage download = await http.GetAsync(binary.browser_download_url, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false))
                         {
@@ -454,17 +473,30 @@ namespace PygoraTray
                             throw new Exception("La firma SHA-256 del instalador no coincide con el release.");
                         }
                         pendingUpdatePath = downloaded;
-                        if (!busy && !exiting) ui.BeginInvoke(new Action(StartPendingUpdate));
+                        if (manual)
+                        {
+                            SetUpdateMenuText("Instalar actualización · v" + latest);
+                            Status("Actualización v" + latest + " descargada y verificada. Pulsa “Instalar actualización” en el menú.", true);
+                        }
+                        else if (!busy && !exiting) ui.BeginInvoke(new Action(StartPendingUpdate));
                     }
                 }
                 catch (Exception ex)
                 {
                     nextUpdateCheck = NextUpdateCheckUtc(DateTime.Now);
                     Log("Actualización automática: " + ex);
+                    if (manual) SetUpdateMenuText("Buscar actualización");
                     Status("Error al buscar o instalar una actualización; se volverá a intentar.", false);
                 }
                 finally { updateCheckBusy = false; }
             });
+        }
+
+        private void SetUpdateMenuText(string text)
+        {
+            if (exiting || ui.IsDisposed) return;
+            Action update = delegate { if (!exiting && !updateItem.IsDisposed) updateItem.Text = text; };
+            try { if (ui.InvokeRequired) ui.BeginInvoke(update); else update(); } catch { }
         }
 
         private static bool IsUpdateCheckWindow(DateTime localTime)
