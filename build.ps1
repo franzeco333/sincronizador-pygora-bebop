@@ -1,4 +1,4 @@
-param([string]$Version = '1.0.3')
+param([string]$Version = '1.0.4')
 $ErrorActionPreference = 'Stop'
 
 if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw "Versión no válida: $Version" }

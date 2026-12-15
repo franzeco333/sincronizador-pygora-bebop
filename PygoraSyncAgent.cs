@@ -32,6 +32,8 @@ namespace PygoraTray
     public class State { public string local { get; set; } public string remote { get; set; } }
     public class RemoteFile { public string id { get; set; } public string name { get; set; } public long size { get; set; } public double uploadedAt { get; set; } }
     public class RemoteFolder { public string name { get; set; } }
+    public class TransferInfo { public string id { get; set; } public string name { get; set; } public string source { get; set; } public bool originSync { get; set; } public bool done { get; set; } public long received { get; set; } public long total { get; set; } }
+    public class DeletedFile { public string name { get; set; } public long size { get; set; } public double modified { get; set; } }
     public class GitHubRelease { public string tag_name { get; set; } public GitHubReleaseAsset[] assets { get; set; } }
     public class GitHubReleaseAsset { public string name { get; set; } public string browser_download_url { get; set; } public string digest { get; set; } }
     public class LocalFile { public string name; public string path; public long size; public long modified; public string signature; }
@@ -142,6 +144,42 @@ namespace PygoraTray
         }
     }
 
+    internal sealed class TransferToast : Form
+    {
+        private readonly Label heading = new Label();
+        private readonly Label file = new Label();
+        private readonly ProgressBar progress = new ProgressBar();
+        private readonly Label percentage = new Label();
+        public event Action Dismissed;
+        protected override bool ShowWithoutActivation { get { return true; } }
+        public TransferToast(Icon icon)
+        {
+            FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false; TopMost = false; ClientSize = new Size(366, 112);
+            BackColor = Color.FromArgb(25, 47, 61);
+            PictureBox logo = new PictureBox { Left = 12, Top = 15, Width = 32, Height = 32, SizeMode = PictureBoxSizeMode.StretchImage, Image = icon.ToBitmap() };
+            heading.SetBounds(54, 11, 275, 20); heading.ForeColor = Color.FromArgb(250, 180, 24); heading.Font = new Font("Segoe UI", 9, FontStyle.Bold);
+            file.SetBounds(54, 33, 288, 24); file.ForeColor = Color.White; file.AutoEllipsis = true; file.Font = new Font("Segoe UI", 9);
+            progress.SetBounds(54, 66, 245, 13); progress.Minimum = 0; progress.Maximum = 1000;
+            percentage.SetBounds(54, 82, 290, 20); percentage.ForeColor = Color.FromArgb(190, 207, 214); percentage.Font = new Font("Segoe UI", 8);
+            Label close = new Label { Text = "×", Left = 337, Top = 8, Width = 22, Height = 22, ForeColor = Color.White, TextAlign = ContentAlignment.MiddleCenter, Cursor = Cursors.Hand, Font = new Font("Segoe UI", 12) };
+            close.Click += delegate { if (Dismissed != null) Dismissed(); };
+            Controls.AddRange(new Control[] { logo, heading, file, progress, percentage, close });
+        }
+        public void SetProgress(string title, string name, long amount, long total, bool done, bool retrying)
+        {
+            heading.Text = title; file.Text = Path.GetFileName(name.Replace('/', Path.DirectorySeparatorChar));
+            if (done) { progress.Style = ProgressBarStyle.Continuous; progress.Value = 1000; percentage.Text = "Completado"; }
+            else if (total > 0 && !retrying)
+            {
+                progress.Style = ProgressBarStyle.Continuous;
+                progress.Value = (int)Math.Max(0, Math.Min(1000, amount * 1000d / total));
+                percentage.Text = (progress.Value / 10).ToString() + "%";
+            }
+            else { progress.Style = ProgressBarStyle.Marquee; percentage.Text = retrying ? "Reintentando…" : "En curso…"; }
+        }
+    }
+
     internal sealed class TrayApp : ApplicationContext
     {
         private readonly string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Baskam", "PygoraSync");
@@ -159,9 +197,11 @@ namespace PygoraTray
         private readonly ToolStripMenuItem folderItem = new ToolStripMenuItem("Abrir carpeta de destino") { Enabled = false };
         private readonly ToolStripMenuItem setupItem = new ToolStripMenuItem("Configurar sincronización paso a paso");
         private readonly ToolStripMenuItem logItem = new ToolStripMenuItem("Ver detalles del problema") { Visible = false };
-        private Form transferProgressWindow;
-        private Label transferProgressLabel;
-        private ProgressBar transferProgressBar;
+        private readonly Dictionary<string, TransferToast> transferToasts = new Dictionary<string, TransferToast>();
+        private readonly HashSet<string> dismissedToasts = new HashSet<string>();
+        private readonly HashSet<string> seenIncoming = new HashSet<string>();
+        private readonly HashSet<string> completedIncoming = new HashSet<string>();
+        private int incomingPollBusy;
         private string lastError = "";
         private DateTime lastErrorLogged = DateTime.MinValue;
         private int pendingTransfers;
@@ -211,6 +251,7 @@ namespace PygoraTray
             timer.Interval = 5000;
             timer.Tick += delegate
             {
+                PollIncomingTransfers();
                 if (!busy && File.Exists(Path.Combine(dir, "update.request"))) { ExitThread(); return; }
                 if (!busy && !String.IsNullOrWhiteSpace(pendingUpdatePath)) { StartPendingUpdate(); return; }
                 if (!busy && !updateCheckBusy && IsUpdateCheckWindow(DateTime.Now) && DateTime.UtcNow >= nextUpdateCheck) CheckForUpdates(false);
@@ -655,6 +696,8 @@ namespace PygoraTray
             applyToRemainingConflicts = null;
             Heartbeat();
             List<RemoteFile> remote = GetFiles();
+            List<DeletedFile> deletions = json.Deserialize<List<DeletedFile>>(http.GetStringAsync(Api("/api/deletions?cloud=" + Uri.EscapeDataString(cfg.cloudId))).GetAwaiter().GetResult()) ?? new List<DeletedFile>();
+            Dictionary<string, DeletedFile> deletedMap = deletions.ToDictionary(x => x.name, StringComparer.OrdinalIgnoreCase);
             Dictionary<string, LocalFile> local = Scan();
             Dictionary<string, RemoteFile> remoteMap = remote.ToDictionary(x => x.name, StringComparer.OrdinalIgnoreCase);
             HashSet<string> names = new HashSet<string>(local.Keys, StringComparer.OrdinalIgnoreCase);
@@ -680,6 +723,13 @@ namespace PygoraTray
                     bool hasLocal = local.TryGetValue(name, out l), hasRemote = remoteMap.TryGetValue(name, out r), known = old.TryGetValue(name, out prior);
                     if (hasLocal && !hasRemote)
                     {
+                        DeletedFile deleted;
+                        if (deletedMap.TryGetValue(name, out deleted) && deleted.size == l.size && deleted.modified > 0 && Math.Abs(deleted.modified - l.modified) < 2500)
+                        {
+                            FileInfo current = new FileInfo(l.path);
+                            if (current.Exists && current.Length == l.size && new DateTimeOffset(current.LastWriteTimeUtc).ToUnixTimeMilliseconds() == l.modified) DeleteLocal(name);
+                            continue;
+                        }
                         if (known && prior.local == l.signature) DeleteLocal(name); else Upload(l, false);
                         continue;
                     }
@@ -847,12 +897,17 @@ namespace PygoraTray
                     {
                         req.Content = new ProgressStreamContent(stream, file.size, delegate(long sent, long total) { ShowUploadProgress(file.name, sent, total); });
                         req.Headers.Add("X-File-Last-Modified", file.modified.ToString());
-                        if (replace) req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", cfg.token);
-                        using (HttpResponseMessage res = http.SendAsync(req).GetAwaiter().GetResult()) res.EnsureSuccessStatusCode();
+                        req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", cfg.token);
+                        req.Headers.Add("X-Pygora-Sync", "1");
+                        using (HttpResponseMessage res = http.SendAsync(req).GetAwaiter().GetResult())
+                        {
+                            if ((int)res.StatusCode == 410) throw new InvalidOperationException("El archivo se eliminó de la nube durante la carga.");
+                            res.EnsureSuccessStatusCode();
+                        }
                     }
                     ReportTransferProgress(file.name, "upload", file.size, file.size, true);
-                    CloseDownloadProgress();
-                    Status("Archivo enviado: " + file.name, true);
+                    FinishLocalToast(file.name, "Archivo enviado · " + cfg.cloudName);
+                    Status("Archivo enviado: " + file.name, false);
                     return;
                 }
                 catch (HttpRequestException ex)
@@ -912,8 +967,8 @@ namespace PygoraTray
                     if (File.Exists(target)) { try { File.Replace(temp, target, null); } catch { File.Delete(target); File.Move(temp, target); } } else File.Move(temp, target);
                     File.SetLastWriteTimeUtc(target, DateTimeOffset.FromUnixTimeMilliseconds((long)file.uploadedAt).UtcDateTime);
                     ReportTransferProgress(file.name, "download", expected, expected, true);
-                    CloseDownloadProgress();
-                    Status("Archivo recibido: " + file.name, true);
+                    FinishLocalToast(file.name, "Archivo recibido · " + cfg.cloudName);
+                    Status("Archivo recibido: " + file.name, false);
                     return;
                 }
                 catch (Exception ex)
@@ -945,67 +1000,101 @@ namespace PygoraTray
             return false;
         }
 
+        private void OnUi(Action action)
+        {
+            if (exiting || ui.IsDisposed) return;
+            try { if (ui.InvokeRequired) ui.Invoke(action); else action(); } catch (InvalidOperationException) { }
+        }
+        private void PlaceToasts()
+        {
+            Rectangle area = Screen.PrimaryScreen.WorkingArea; int bottom = area.Bottom - 12;
+            foreach (TransferToast toast in transferToasts.Values.Reverse())
+            {
+                toast.Location = new Point(area.Right - toast.Width - 12, bottom - toast.Height);
+                bottom -= toast.Height + 8;
+            }
+        }
+        private void RemoveToast(string key, bool dismissed)
+        {
+            TransferToast toast;
+            if (dismissed) dismissedToasts.Add(key);
+            if (transferToasts.TryGetValue(key, out toast)) { transferToasts.Remove(key); toast.Close(); toast.Dispose(); PlaceToasts(); }
+        }
+        private void ShowToast(string key, string title, string name, long amount, long total, bool done = false, bool retrying = false)
+        {
+            OnUi(delegate
+            {
+                if (dismissedToasts.Contains(key)) return;
+                TransferToast toast;
+                if (transferToasts.TryGetValue(key, out toast) && Equals(toast.Tag, "done") && !done) { RemoveToast(key, false); toast = null; }
+                if (toast == null && !transferToasts.ContainsKey(key))
+                {
+                    toast = new TransferToast(trayIcon); transferToasts[key] = toast;
+                    toast.Dismissed += delegate { RemoveToast(key, true); };
+                    toast.SetProgress(title, name, amount, total, done, retrying);
+                    PlaceToasts(); toast.Show(); System.Media.SystemSounds.Asterisk.Play();
+                }
+                else toast.SetProgress(title, name, amount, total, done, retrying);
+                if (done)
+                {
+                    toast.Tag = "done";
+                    TransferToast completedToast = toast;
+                    System.Windows.Forms.Timer delay = new System.Windows.Forms.Timer { Interval = 4500 };
+                    delay.Tick += delegate { delay.Stop(); delay.Dispose(); TransferToast current; if (transferToasts.TryGetValue(key, out current) && current == completedToast) RemoveToast(key, false); };
+                    delay.Start();
+                }
+            });
+        }
         private void ShowDownloadProgress(string name, long received, long total, bool retrying)
         {
             ReportTransferProgress(name, "download", received, total);
-            Action update = delegate
-            {
-                if (transferProgressWindow == null || transferProgressWindow.IsDisposed)
-                {
-                    transferProgressWindow = new Form { Text = "Sincronización de Pygora", FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(440, 112), MinimizeBox = false, MaximizeBox = false, ControlBox = false, ShowInTaskbar = false, TopMost = false };
-                    transferProgressLabel = new Label { Left = 18, Top = 17, Width = 404, Height = 34, AutoEllipsis = true, TextAlign = System.Drawing.ContentAlignment.MiddleLeft };
-                    transferProgressBar = new ProgressBar { Left = 18, Top = 62, Width = 404, Height = 24, Minimum = 0, Maximum = 1000, Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 26 };
-                    transferProgressWindow.Controls.Add(transferProgressLabel);
-                    transferProgressWindow.Controls.Add(transferProgressBar);
-                }
-                if (retrying)
-                {
-                    transferProgressLabel.Text = "Conexión interrumpida. Reintentando “" + Path.GetFileName(name) + "”…";
-                    transferProgressBar.Style = ProgressBarStyle.Marquee;
-                }
-                else
-                {
-                    transferProgressLabel.Text = total > 0
-                        ? "Descargando “" + Path.GetFileName(name) + "” · " + FormatBytes(received) + " de " + FormatBytes(total)
-                        : "Descargando “" + Path.GetFileName(name) + "”…";
-                    if (total > 0)
-                    {
-                        transferProgressBar.Style = ProgressBarStyle.Continuous;
-                        transferProgressBar.Value = (int)Math.Max(0, Math.Min(1000, received * 1000 / total));
-                    }
-                    else transferProgressBar.Style = ProgressBarStyle.Marquee;
-                }
-                if (!transferProgressWindow.Visible) transferProgressWindow.Show();
-            };
-            if (ui.InvokeRequired) ui.Invoke(update); else update();
+            ShowToast("local", "Descargando · " + (cfg == null ? "Pygora" : cfg.cloudName), name, received, total, false, retrying);
         }
-
         private void ShowUploadProgress(string name, long sent, long total)
         {
             ReportTransferProgress(name, "upload", sent, total);
-            Action update = delegate
-            {
-                if (transferProgressWindow == null || transferProgressWindow.IsDisposed)
-                {
-                    transferProgressWindow = new Form { Text = "Sincronización de Pygora", FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(440, 112), MinimizeBox = false, MaximizeBox = false, ControlBox = false, ShowInTaskbar = false, TopMost = false };
-                    transferProgressLabel = new Label { Left = 18, Top = 17, Width = 404, Height = 34, AutoEllipsis = true, TextAlign = System.Drawing.ContentAlignment.MiddleLeft };
-                    transferProgressBar = new ProgressBar { Left = 18, Top = 62, Width = 404, Height = 24, Minimum = 0, Maximum = 1000, Style = ProgressBarStyle.Continuous };
-                    transferProgressWindow.Controls.Add(transferProgressLabel); transferProgressWindow.Controls.Add(transferProgressBar);
-                }
-                transferProgressLabel.Text = total > 0 ? "Subiendo “" + Path.GetFileName(name) + "” · " + FormatBytes(sent) + " de " + FormatBytes(total) : "Subiendo “" + Path.GetFileName(name) + "”…";
-                transferProgressBar.Style = total > 0 ? ProgressBarStyle.Continuous : ProgressBarStyle.Marquee;
-                if (total > 0) transferProgressBar.Value = (int)Math.Max(0, Math.Min(1000, sent * 1000 / total));
-                if (!transferProgressWindow.Visible) transferProgressWindow.Show();
-            };
-            if (ui.InvokeRequired) ui.Invoke(update); else update();
+            ShowToast("local", "Subiendo · " + (cfg == null ? "Pygora" : cfg.cloudName), name, sent, total);
         }
-
+        private void FinishLocalToast(string name, string title)
+        {
+            ShowToast("local", title, name, 1, 1, true);
+            OnUi(delegate { dismissedToasts.Remove("local"); });
+        }
         private void CloseDownloadProgress()
         {
-            Action close = delegate { if (transferProgressWindow != null && transferProgressWindow.Visible) transferProgressWindow.Hide(); };
-            if (ui.InvokeRequired) ui.Invoke(close); else close();
+            OnUi(delegate { RemoveToast("local", false); dismissedToasts.Remove("local"); });
         }
-
+        private void PollIncomingTransfers()
+        {
+            if (exiting || cfg == null || String.IsNullOrWhiteSpace(cfg.cloudId) || Interlocked.Exchange(ref incomingPollBusy, 1) != 0) return;
+            string cloudId = cfg.cloudId, cloudName = cfg.cloudName;
+            Task.Run(async delegate
+            {
+                try
+                {
+                    string data = await http.GetStringAsync(Api("/api/transfers?cloud=" + Uri.EscapeDataString(cloudId))).ConfigureAwait(false);
+                    List<TransferInfo> items = json.Deserialize<List<TransferInfo>>(data) ?? new List<TransferInfo>();
+                    OnUi(delegate
+                    {
+                        HashSet<string> current = new HashSet<string>();
+                        foreach (TransferInfo item in items.Where(x => x.source == "server" && !x.originSync))
+                        {
+                            current.Add(item.id);
+                            if (item.done)
+                            {
+                                seenIncoming.Add(item.id);
+                                if (completedIncoming.Add(item.id)) ShowToast(item.id, "Carga recibida · " + cloudName, item.name, item.total, item.total, true);
+                            }
+                            else { seenIncoming.Add(item.id); ShowToast(item.id, "Subiendo a " + cloudName, item.name, item.received, item.total); }
+                        }
+                        foreach (string id in seenIncoming.Where(x => !current.Contains(x)).ToList())
+                        { seenIncoming.Remove(id); completedIncoming.Remove(id); RemoveToast(id, false); dismissedToasts.Remove(id); }
+                    });
+                }
+                catch { }
+                finally { Interlocked.Exchange(ref incomingPollBusy, 0); }
+            });
+        }
         private static string FormatBytes(long bytes)
         {
             if (bytes >= 1024L * 1024 * 1024) return (bytes / 1024d / 1024d / 1024d).ToString("0.0") + " GB";
@@ -1094,7 +1183,7 @@ namespace PygoraTray
 
         protected override void ExitThreadCore()
         {
-            exiting = true; timer.Stop(); timer.Dispose(); icon.Visible = false; icon.Dispose(); trayIcon.Dispose(); menu.Dispose(); if (transferProgressWindow != null) transferProgressWindow.Dispose(); ui.Dispose(); http.Dispose();
+            exiting = true; timer.Stop(); timer.Dispose(); icon.Visible = false; icon.Dispose(); trayIcon.Dispose(); menu.Dispose(); foreach (TransferToast toast in transferToasts.Values) toast.Dispose(); transferToasts.Clear(); ui.Dispose(); http.Dispose();
             base.ExitThreadCore();
         }
     }
