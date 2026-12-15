@@ -146,12 +146,24 @@ namespace PygoraTray
 
     internal sealed class TransferToast : Form
     {
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
         private readonly Label heading = new Label();
         private readonly Label file = new Label();
         private readonly ProgressBar progress = new ProgressBar();
         private readonly Label percentage = new Label();
         public event Action Dismissed;
         protected override bool ShowWithoutActivation { get { return true; } }
+        protected override CreateParams CreateParams
+        {
+            get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x08000000 | 0x00000080; return cp; }
+        }
+        public void ShowBanner()
+        {
+            Show();
+            // Raise once without taking focus. Other windows can subsequently cover it.
+            SetWindowPos(Handle, IntPtr.Zero, Left, Top, Width, Height, 0x0010 | 0x0040);
+        }
         public TransferToast(Icon icon)
         {
             FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.Manual;
@@ -177,6 +189,15 @@ namespace PygoraTray
                 percentage.Text = (progress.Value / 10).ToString() + "%";
             }
             else { progress.Style = ProgressBarStyle.Marquee; percentage.Text = retrying ? "Reintentando…" : "En curso…"; }
+        }
+        public void SetMessage(string title, string message)
+        {
+            heading.Text = title;
+            file.SetBounds(54, 34, 288, 65);
+            file.AutoEllipsis = true;
+            file.Text = message;
+            progress.Visible = false;
+            percentage.Visible = false;
         }
     }
 
@@ -221,7 +242,7 @@ namespace PygoraTray
             http.DefaultRequestHeaders.UserAgent.ParseAdd("PygoraSyncAgent/" + Program.AgentVersion);
             http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
             IntPtr h = ui.Handle;
-            menu.Items.Add("Abrir Pygora (v1.0.3)", null, delegate { OpenPage(); });
+            menu.Items.Add("Abrir Pygora", null, delegate { OpenPage(); });
             menu.Items.Add(versionItem);
             folderItem.Click += delegate { OpenDestinationFolder(); };
             menu.Items.Add(folderItem);
@@ -236,6 +257,7 @@ namespace PygoraTray
                 CheckForUpdates(true);
             };
             menu.Items.Add(updateItem);
+            menu.Items.Add("Probar aviso", null, delegate { Status("Aviso de prueba del sincronizador · v" + Program.AgentVersion, true); });
             logItem.Click += delegate { OpenLog(); };
             menu.Items.Add(logItem);
             menu.Items.Add(new ToolStripSeparator());
@@ -274,11 +296,8 @@ namespace PygoraTray
                 icon.Text = label.Length > 63 ? label.Substring(0, 63) : label;
                 if (balloon)
                 {
-                    if (text.StartsWith("Archivo recibido:", StringComparison.OrdinalIgnoreCase) || text.IndexOf("actualización", StringComparison.OrdinalIgnoreCase) >= 0) System.Media.SystemSounds.Asterisk.Play();
-                    icon.BalloonTipTitle = text.StartsWith("Archivo recibido:", StringComparison.OrdinalIgnoreCase) ? "Nuevo archivo en " + (cfg == null ? "Pygora" : cfg.cloudName) : "Pygora Bebop";
-                    icon.BalloonTipText = text;
-                    icon.BalloonTipIcon = text.StartsWith("Error", StringComparison.OrdinalIgnoreCase) ? ToolTipIcon.Error : ToolTipIcon.Info;
-                    icon.ShowBalloonTip(5000);
+                    string key = "status-" + Guid.NewGuid().ToString("N");
+                    ShowToast(key, "Pygora Bebop", text, 1, 1, true);
                 }
             };
             if (ui.InvokeRequired) ui.BeginInvoke(action); else action();
@@ -1031,9 +1050,11 @@ namespace PygoraTray
                 {
                     toast = new TransferToast(trayIcon); transferToasts[key] = toast;
                     toast.Dismissed += delegate { RemoveToast(key, true); };
-                    toast.SetProgress(title, name, amount, total, done, retrying);
-                    PlaceToasts(); toast.Show(); System.Media.SystemSounds.Asterisk.Play();
+                    if (key.StartsWith("status-")) toast.SetMessage(title, name);
+                    else toast.SetProgress(title, name, amount, total, done, retrying);
+                    PlaceToasts(); toast.ShowBanner(); System.Media.SystemSounds.Asterisk.Play();
                 }
+                else if (key.StartsWith("status-")) toast.SetMessage(title, name);
                 else toast.SetProgress(title, name, amount, total, done, retrying);
                 if (done)
                 {
