@@ -153,6 +153,8 @@ namespace PygoraTray
         private readonly ProgressBar progress = new ProgressBar();
         private readonly Label percentage = new Label();
         public event Action Dismissed;
+        public event Action OpenRequested;
+        public string TargetName { get; private set; }
         protected override bool ShowWithoutActivation { get { return true; } }
         protected override CreateParams CreateParams
         {
@@ -177,9 +179,13 @@ namespace PygoraTray
             Label close = new Label { Text = "×", Left = 337, Top = 8, Width = 22, Height = 22, ForeColor = Color.White, TextAlign = ContentAlignment.MiddleCenter, Cursor = Cursors.Hand, Font = new Font("Segoe UI", 12) };
             close.Click += delegate { if (Dismissed != null) Dismissed(); };
             Controls.AddRange(new Control[] { logo, heading, file, progress, percentage, close });
+            foreach (Control control in new Control[] { this, logo, heading, file, progress, percentage })
+                control.Click += delegate { if (TargetName != null && OpenRequested != null) OpenRequested(); };
         }
         public void SetProgress(string title, string name, long amount, long total, bool done, bool retrying)
         {
+            TargetName = name;
+            Cursor = Cursors.Hand;
             heading.Text = title; file.Text = Path.GetFileName(name.Replace('/', Path.DirectorySeparatorChar));
             if (done) { progress.Style = ProgressBarStyle.Continuous; progress.Value = 1000; percentage.Text = "Completado"; }
             else if (total > 0 && !retrying)
@@ -192,6 +198,7 @@ namespace PygoraTray
         }
         public void SetMessage(string title, string message)
         {
+            TargetName = null;
             heading.Text = title;
             file.SetBounds(54, 34, 288, 65);
             file.AutoEllipsis = true;
@@ -620,6 +627,21 @@ namespace PygoraTray
                 Process.Start(new ProcessStartInfo(address) { UseShellExecute = true });
             }
             catch (Exception ex) { Status("no se pudo abrir Pygora: " + ex.Message, true); }
+        }
+
+        private void OpenPreviewPage(string name, string transferId)
+        {
+            if (cfg == null || String.IsNullOrWhiteSpace(name)) return;
+            try
+            {
+                Uri origin = new Uri(cfg.serverUrl);
+                if (origin.Scheme != Uri.UriSchemeHttps && origin.Scheme != Uri.UriSchemeHttp) return;
+                string address = origin.GetLeftPart(UriPartial.Authority) + "/?pygoraCloud=" + Uri.EscapeDataString(cfg.cloudId)
+                    + "&pygoraFile=" + Uri.EscapeDataString(name);
+                if (!String.IsNullOrEmpty(transferId)) address += "&pygoraTransfer=" + Uri.EscapeDataString(transferId);
+                Process.Start(new ProcessStartInfo(address) { UseShellExecute = true });
+            }
+            catch (Exception ex) { Status("No se pudo abrir la vista previa: " + ex.Message, true); }
         }
         private void TogglePause() { paused = !paused; pauseItem.Text = paused ? "Reanudar sincronización" : "Pausar sincronización"; Status(paused ? "sincronización pausada" : "sincronización reanudada", true); if (!paused) StartSync(); }
 
@@ -1050,6 +1072,10 @@ namespace PygoraTray
                 {
                     toast = new TransferToast(trayIcon); transferToasts[key] = toast;
                     toast.Dismissed += delegate { RemoveToast(key, true); };
+                    toast.OpenRequested += delegate
+                    {
+                        OpenPreviewPage(toast.TargetName, key.StartsWith("incoming:") ? key : null);
+                    };
                     if (key.StartsWith("status-")) toast.SetMessage(title, name);
                     else toast.SetProgress(title, name, amount, total, done, retrying);
                     PlaceToasts(); toast.ShowBanner(); System.Media.SystemSounds.Asterisk.Play();
@@ -1060,7 +1086,7 @@ namespace PygoraTray
                 {
                     toast.Tag = "done";
                     TransferToast completedToast = toast;
-                    System.Windows.Forms.Timer delay = new System.Windows.Forms.Timer { Interval = 4500 };
+                    System.Windows.Forms.Timer delay = new System.Windows.Forms.Timer { Interval = key.StartsWith("status-") ? 4500 : 15000 };
                     delay.Tick += delegate { delay.Stop(); delay.Dispose(); TransferToast current; if (transferToasts.TryGetValue(key, out current) && current == completedToast) RemoveToast(key, false); };
                     delay.Start();
                 }
