@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -30,13 +31,14 @@ namespace PygoraTray
         public Dictionary<string, State> state { get; set; }
     }
     public class State { public string local { get; set; } public string remote { get; set; } }
-    public class RemoteFile { public string id { get; set; } public string name { get; set; } public long size { get; set; } public double uploadedAt { get; set; } }
+    public class RemoteFile { public string id { get; set; } public string name { get; set; } public long size { get; set; } public double createdAt { get; set; } public double modifiedAt { get; set; } public double uploadedAt { get; set; } }
     public class RemoteFolder { public string name { get; set; } }
     public class TransferInfo { public string id { get; set; } public string name { get; set; } public string source { get; set; } public bool originSync { get; set; } public bool done { get; set; } public long received { get; set; } public long total { get; set; } }
-    public class DeletedFile { public string name { get; set; } public long size { get; set; } public double modified { get; set; } }
+    public class DeletedSignature { public long size { get; set; } public double modified { get; set; } }
+    public class DeletedFile { public string name { get; set; } public long size { get; set; } public double modified { get; set; } public List<DeletedSignature> signatures { get; set; } }
     public class GitHubRelease { public string tag_name { get; set; } public GitHubReleaseAsset[] assets { get; set; } }
     public class GitHubReleaseAsset { public string name { get; set; } public string browser_download_url { get; set; } public string digest { get; set; } }
-    public class LocalFile { public string name; public string path; public long size; public long modified; public string signature; }
+    public class LocalFile { public string name; public string path; public long size; public long modified; public long created; public string signature; }
     public enum Choice { Local, Cloud, Both }
 
     internal static class Program
@@ -148,6 +150,8 @@ namespace PygoraTray
     {
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        private static readonly IntPtr HwndTopmost = new IntPtr(-1);
+        private static readonly IntPtr HwndNoTopmost = new IntPtr(-2);
         private readonly Label heading = new Label();
         private readonly Label file = new Label();
         private readonly ProgressBar progress = new ProgressBar();
@@ -163,8 +167,12 @@ namespace PygoraTray
         public void ShowBanner()
         {
             Show();
-            // Raise once without taking focus. Other windows can subsequently cover it.
-            SetWindowPos(Handle, IntPtr.Zero, Left, Top, Width, Height, 0x0010 | 0x0040);
+            // Briefly raise the banner above fullscreen app windows without focus,
+            // then return it to the normal window order so it can be covered.
+            SetWindowPos(Handle, HwndTopmost, Left, Top, Width, Height, 0x0010 | 0x0040);
+            System.Windows.Forms.Timer lower = new System.Windows.Forms.Timer { Interval = 1800 };
+            lower.Tick += delegate { lower.Stop(); lower.Dispose(); if (!IsDisposed) SetWindowPos(Handle, HwndNoTopmost, Left, Top, Width, Height, 0x0010 | 0x0040); };
+            lower.Start();
         }
         public TransferToast(Icon icon)
         {
@@ -241,6 +249,7 @@ namespace PygoraTray
         private DateTime nextUpdateCheck = DateTime.MinValue;
         private bool updateCheckBusy;
         private volatile string pendingUpdatePath;
+        private volatile bool pendingUpdateLaunchBlocked;
         private DateTime lastTransferReport = DateTime.MinValue;
 
         public TrayApp()
@@ -259,12 +268,11 @@ namespace PygoraTray
             menu.Items.Add(setupItem);
             updateItem.Click += delegate
             {
-                if (!String.IsNullOrWhiteSpace(pendingUpdatePath)) { StartPendingUpdate(); return; }
+                if (!String.IsNullOrWhiteSpace(pendingUpdatePath)) { pendingUpdateLaunchBlocked = false; StartPendingUpdate(); return; }
                 if (updateCheckBusy) return;
                 CheckForUpdates(true);
             };
             menu.Items.Add(updateItem);
-            menu.Items.Add("Probar aviso", null, delegate { Status("Aviso de prueba del sincronizador · v" + Program.AgentVersion, true); });
             logItem.Click += delegate { OpenLog(); };
             menu.Items.Add(logItem);
             menu.Items.Add(new ToolStripSeparator());
@@ -282,7 +290,7 @@ namespace PygoraTray
             {
                 PollIncomingTransfers();
                 if (!busy && File.Exists(Path.Combine(dir, "update.request"))) { ExitThread(); return; }
-                if (!busy && !String.IsNullOrWhiteSpace(pendingUpdatePath)) { StartPendingUpdate(); return; }
+                if (!busy && !pendingUpdateLaunchBlocked && !String.IsNullOrWhiteSpace(pendingUpdatePath)) { StartPendingUpdate(); return; }
                 if (!busy && !updateCheckBusy && IsUpdateCheckWindow(DateTime.Now) && DateTime.UtcNow >= nextUpdateCheck) CheckForUpdates(false);
                 StartSync();
             };
@@ -540,6 +548,7 @@ namespace PygoraTray
                             throw new Exception("La firma SHA-256 del instalador no coincide con el release.");
                         }
                         pendingUpdatePath = downloaded;
+                        pendingUpdateLaunchBlocked = false;
                         if (manual)
                         {
                             SetUpdateMenuText("Instalar actualización · v" + latest);
@@ -586,11 +595,37 @@ namespace PygoraTray
         {
             if (busy || exiting || String.IsNullOrWhiteSpace(pendingUpdatePath)) return;
             string downloaded = pendingUpdatePath;
-            pendingUpdatePath = null;
             string installedExe = Path.Combine(dir, "PygoraSyncAgent.exe");
-            Status("Actualización verificada; el sincronizador se reiniciará…", true);
-            Process.Start(new ProcessStartInfo { FileName = downloaded, Arguments = "--replace \"" + installedExe + "\" " + Process.GetCurrentProcess().Id + " --silent", WorkingDirectory = dir, UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden });
-            ExitThread();
+            if (!File.Exists(downloaded))
+            {
+                pendingUpdatePath = null;
+                pendingUpdateLaunchBlocked = false;
+                SetUpdateMenuText("Buscar actualización");
+                Status("Windows o el antivirus quitó el archivo de actualización. El sincronizador sigue en v" + Program.AgentVersion + "; vuelve a buscar la actualización o consulta el registro.", true);
+                return;
+            }
+            try
+            {
+                Status("Actualización verificada; el sincronizador se reiniciará…", true);
+                Process.Start(new ProcessStartInfo { FileName = downloaded, Arguments = "--replace \"" + installedExe + "\" " + Process.GetCurrentProcess().Id + " --silent", WorkingDirectory = dir, UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden });
+                pendingUpdatePath = null;
+                pendingUpdateLaunchBlocked = false;
+                ExitThread();
+            }
+            catch (Win32Exception ex)
+            {
+                pendingUpdateLaunchBlocked = true;
+                Log("Windows impidió iniciar el actualizador descargado (código " + ex.NativeErrorCode + "): " + ex);
+                SetUpdateMenuText("Reintentar instalación de actualización");
+                Status("Windows o el antivirus bloqueó la actualización. Pygora sigue en v" + Program.AgentVersion + " y continuará sincronizando. Revisa el historial de protección del antivirus; no desactives la protección.", true);
+            }
+            catch (Exception ex)
+            {
+                pendingUpdateLaunchBlocked = true;
+                Log("No se pudo iniciar el actualizador: " + ex);
+                SetUpdateMenuText("Reintentar instalación de actualización");
+                Status("No se pudo iniciar la actualización. Pygora sigue en v" + Program.AgentVersion + " y continuará sincronizando. Consulta el registro para ver el motivo.", true);
+            }
         }
 
         private void SaveConfig()
@@ -609,7 +644,8 @@ namespace PygoraTray
                     Environment.GetFolderPath(Environment.SpecialFolder.Programs),
                     Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
                     Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),
-                    Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory)
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft", "Internet Explorer", "Quick Launch", "User Pinned", "TaskBar")
                 };
                 List<string> shortcuts = new List<string>();
                 foreach (string root in roots)
@@ -696,8 +732,9 @@ namespace PygoraTray
             if (found == IntPtr.Zero) return false;
             if (IsIconic(found)) ShowWindow(found, 9);
             else ShowWindow(found, 5);
-            SetForegroundWindow(found);
-            return true;
+            BringWindowToTop(found);
+            bool activated = SetForegroundWindow(found);
+            return activated || GetForegroundWindow() == found;
         }
 
         private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
@@ -706,7 +743,9 @@ namespace PygoraTray
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
         [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
         [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int command);
+        [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hwnd);
         [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
 
         private void StartSync()
@@ -765,7 +804,7 @@ namespace PygoraTray
                     if (hasLocal && !hasRemote)
                     {
                         DeletedFile deleted;
-                        if (deletedMap.TryGetValue(name, out deleted) && deleted.size == l.size && deleted.modified > 0 && Math.Abs(deleted.modified - l.modified) < 2500)
+                        if (deletedMap.TryGetValue(name, out deleted) && MatchesDeletion(deleted, l))
                         {
                             FileInfo current = new FileInfo(l.path);
                             if (current.Exists && current.Length == l.size && new DateTimeOffset(current.LastWriteTimeUtc).ToUnixTimeMilliseconds() == l.modified) DeleteLocal(name);
@@ -783,7 +822,7 @@ namespace PygoraTray
                     string ls = l.signature, rs = RemoteSig(r);
                     if (!known)
                     {
-                        if (l.size != r.size || Math.Abs(l.modified - r.uploadedAt) > 2500) Resolve(l, r);
+                        if (l.size != r.size || Math.Abs(l.modified - RemoteModified(r)) > 2500) Resolve(l, r);
                     }
                     else
                     {
@@ -840,12 +879,19 @@ namespace PygoraTray
             string root = cfg.folderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             foreach (string path in Directory.GetFiles(root, "*", SearchOption.AllDirectories))
             {
-                if (path.EndsWith(".pygora-tmp", StringComparison.OrdinalIgnoreCase)) continue;
+                string leaf = Path.GetFileName(path);
+                // The server streams incoming uploads into the cloud folder first and
+                // renames them to their final name only after the upload completes.
+                // These temporary artifacts must never be synchronized as user files.
+                if (leaf.StartsWith(".traspaso-upload-", StringComparison.OrdinalIgnoreCase)
+                    || leaf.EndsWith(".pygora-tmp", StringComparison.OrdinalIgnoreCase)
+                    || Path.GetExtension(leaf).Equals(".tmp", StringComparison.OrdinalIgnoreCase)) continue;
                 string name = path.Substring(root.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Replace('\\', '/');
                 if (!SafePath(name)) throw new Exception("Nombre no compatible con Windows: " + name);
                 FileInfo f = new FileInfo(path);
                 long modified = new DateTimeOffset(f.LastWriteTimeUtc).ToUnixTimeMilliseconds();
-                result[name] = new LocalFile { name = name, path = path, size = f.Length, modified = modified, signature = f.Length + ":" + modified };
+                long created = new DateTimeOffset(f.CreationTimeUtc).ToUnixTimeMilliseconds();
+                result[name] = new LocalFile { name = name, path = path, size = f.Length, modified = modified, created = created, signature = f.Length + ":" + modified };
             }
             return result;
         }
@@ -934,19 +980,31 @@ namespace PygoraTray
                 {
                     string route = replace ? "/api/files/" + EncodeId(file.name) + "?cloud=" + Uri.EscapeDataString(cfg.cloudId) : "/api/files?name=" + Uri.EscapeDataString(file.name) + "&cloud=" + Uri.EscapeDataString(cfg.cloudId);
                     using (HttpRequestMessage req = new HttpRequestMessage(replace ? HttpMethod.Put : HttpMethod.Post, Api(route)))
-                    using (FileStream stream = new FileStream(file.path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    // Let design apps save or atomically replace a file while its bytes
+                    // are being sent. Sharing write access avoids Adobe's -54 lock error.
+                    using (FileStream stream = new FileStream(file.path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                     {
                         req.Content = new ProgressStreamContent(stream, file.size, delegate(long sent, long total) { ShowUploadProgress(file.name, sent, total); });
                         req.Headers.Add("X-File-Last-Modified", file.modified.ToString());
+                        if (file.created > 0) req.Headers.Add("X-File-Created", file.created.ToString());
                         req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", cfg.token);
                         req.Headers.Add("X-Pygora-Sync", "1");
                         using (HttpResponseMessage res = http.SendAsync(req).GetAwaiter().GetResult())
                         {
-                            if ((int)res.StatusCode == 410) throw new InvalidOperationException("El archivo se eliminó de la nube durante la carga.");
+                            if ((int)res.StatusCode == 410)
+                            {
+                                ReportTransferProgress(file.name, "upload", file.size, file.size, false, true);
+                                CloseDownloadProgress();
+                                Status("Se respetó la eliminación de " + Path.GetFileName(file.name), false);
+                                return;
+                            }
                             res.EnsureSuccessStatusCode();
                         }
                     }
                     ReportTransferProgress(file.name, "upload", file.size, file.size, true);
+                    // FileShare.Delete lets Explorer remove/rename a file during an upload.
+                    // If that happened, remove the just-sent copy instead of restoring it on the next scan.
+                    if (DeleteUploadedCopyIfSourceDisappeared(file)) { CloseDownloadProgress(); return; }
                     FinishLocalToast(file.name, "Archivo enviado · " + cfg.cloudName);
                     Status("Archivo enviado: " + file.name, false);
                     return;
@@ -954,7 +1012,11 @@ namespace PygoraTray
                 catch (HttpRequestException ex)
                 {
                     if (pendingWizard) { ReportTransferProgress(file.name, "upload", 0, file.size, false, true); CloseDownloadProgress(); return; }
-                    if (!replace && ex.Message.IndexOf("409", StringComparison.OrdinalIgnoreCase) >= 0 && RemoteAlreadyHas(file)) { ReportTransferProgress(file.name, "upload", file.size, file.size, true); CloseDownloadProgress(); return; }
+                    if (!replace && ex.Message.IndexOf("409", StringComparison.OrdinalIgnoreCase) >= 0 && RemoteAlreadyHas(file))
+                    {
+                        if (!DeleteUploadedCopyIfSourceDisappeared(file)) ReportTransferProgress(file.name, "upload", file.size, file.size, true);
+                        CloseDownloadProgress(); return;
+                    }
                     if (attempt >= 4) { ReportTransferProgress(file.name, "upload", 0, file.size, false, true); CloseDownloadProgress(); throw; }
                     Status("Conexión interrumpida al subir " + Path.GetFileName(file.name) + "; reintentando…", false);
                     Thread.Sleep(attempt * 2000);
@@ -1006,7 +1068,7 @@ namespace PygoraTray
                         }
                     }
                     if (File.Exists(target)) { try { File.Replace(temp, target, null); } catch { File.Delete(target); File.Move(temp, target); } } else File.Move(temp, target);
-                    File.SetLastWriteTimeUtc(target, DateTimeOffset.FromUnixTimeMilliseconds((long)file.uploadedAt).UtcDateTime);
+                    File.SetLastWriteTimeUtc(target, DateTimeOffset.FromUnixTimeMilliseconds((long)RemoteModified(file)).UtcDateTime);
                     ReportTransferProgress(file.name, "download", expected, expected, true);
                     FinishLocalToast(file.name, "Archivo recibido · " + cfg.cloudName);
                     Status("Archivo recibido: " + file.name, false);
@@ -1029,7 +1091,7 @@ namespace PygoraTray
             try
             {
                 RemoteFile match = GetFiles().FirstOrDefault(x => String.Equals(x.name, file.name, StringComparison.OrdinalIgnoreCase));
-                return match != null && match.size == file.size && Math.Abs(match.uploadedAt - file.modified) < 5000;
+                return match != null && match.size == file.size && Math.Abs(RemoteModified(match) - file.modified) < 5000;
             }
             catch { return false; }
         }
@@ -1150,7 +1212,20 @@ namespace PygoraTray
             return bytes + " B";
         }
 
-        private void DeleteLocal(string name) { string p = Path.Combine(cfg.folderPath, name.Replace('/', Path.DirectorySeparatorChar)); if (File.Exists(p)) File.Delete(p); }
+        private void DeleteLocal(string name)
+        {
+            string p = Path.Combine(cfg.folderPath, name.Replace('/', Path.DirectorySeparatorChar));
+            for (int attempt = 0; ; attempt++)
+            {
+                try { File.Delete(p); return; }
+                catch (Exception ex)
+                {
+                    if (!(ex is IOException) && !(ex is UnauthorizedAccessException)) throw;
+                    if (attempt >= 3) throw new IOException("Windows no permitió eliminar “" + Path.GetFileName(name) + "”. Puede estar abierto en otro programa; Pygora volverá a intentarlo automáticamente.", ex);
+                    Thread.Sleep(250 * (attempt + 1));
+                }
+            }
+        }
         private void DeleteRemote(RemoteFile file)
         {
             using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Delete, Api("/api/files/" + Uri.EscapeDataString(file.id) + "?cloud=" + Uri.EscapeDataString(cfg.cloudId))))
@@ -1196,7 +1271,7 @@ namespace PygoraTray
                 string copyName = CopyName(local.name, used), target = Path.Combine(cfg.folderPath, copyName.Replace('/', Path.DirectorySeparatorChar));
                 Directory.CreateDirectory(Path.GetDirectoryName(target)); File.Copy(local.path, target, false);
                 FileInfo info = new FileInfo(target);
-                Upload(new LocalFile { name = copyName, path = target, size = info.Length, modified = local.modified, signature = local.signature }, false);
+                Upload(new LocalFile { name = copyName, path = target, size = info.Length, modified = local.modified, created = local.created, signature = local.signature }, false);
                 Download(remote);
             }
         }
@@ -1209,7 +1284,29 @@ namespace PygoraTray
         }
 
         private string Api(string path) { return cfg.serverUrl.TrimEnd('/') + path; }
-        private static string RemoteSig(RemoteFile f) { return f.size + ":" + Math.Round(f.uploadedAt); }
+        private static bool MatchesDeletion(DeletedFile deleted, LocalFile local)
+        {
+            if (deleted == null || local == null) return false;
+            if (deleted.signatures != null && deleted.signatures.Any(signature => signature != null && signature.size == local.size && signature.modified > 0 && Math.Abs(signature.modified - local.modified) < 2500)) return true;
+            return deleted.size == local.size && deleted.modified > 0 && Math.Abs(deleted.modified - local.modified) < 2500;
+        }
+        private static bool IsLocalFileGone(string path)
+        {
+            try { File.GetAttributes(path); return false; }
+            catch (FileNotFoundException) { return true; }
+            catch (DirectoryNotFoundException) { return true; }
+        }
+        private bool DeleteUploadedCopyIfSourceDisappeared(LocalFile file)
+        {
+            if (!IsLocalFileGone(file.path)) return false;
+            RemoteFile uploaded = GetFiles().FirstOrDefault(x => String.Equals(x.name, file.name, StringComparison.OrdinalIgnoreCase) && x.size == file.size && Math.Abs(RemoteModified(x) - file.modified) < 2500);
+            if (uploaded != null) DeleteRemote(uploaded);
+            ReportTransferProgress(file.name, "upload", file.size, file.size, false, true);
+            Status("No se restauró “" + Path.GetFileName(file.name) + "” porque se quitó de la carpeta.", false);
+            return true;
+        }
+        private static double RemoteModified(RemoteFile f) { return f.modifiedAt > 0 ? f.modifiedAt : f.uploadedAt; }
+        private static string RemoteSig(RemoteFile f) { return f.size + ":" + Math.Round(RemoteModified(f)); }
         private static string EncodeId(string name) { return Convert.ToBase64String(Encoding.UTF8.GetBytes(name)).TrimEnd('=').Replace('+', '-').Replace('/', '_'); }
         private static bool SafePath(string name)
         {
