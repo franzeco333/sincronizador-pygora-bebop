@@ -33,13 +33,14 @@ namespace PygoraTray
     public class State { public string local { get; set; } public string remote { get; set; } }
     public class RemoteFile { public string id { get; set; } public string name { get; set; } public long size { get; set; } public double createdAt { get; set; } public double modifiedAt { get; set; } public double uploadedAt { get; set; } }
     public class RemoteFolder { public string name { get; set; } }
-    public class TransferInfo { public string id { get; set; } public string name { get; set; } public string source { get; set; } public bool originSync { get; set; } public bool done { get; set; } public long received { get; set; } public long total { get; set; } }
+    public class TransferInfo { public string id { get; set; } public string name { get; set; } public string source { get; set; } public string direction { get; set; } public string markedName { get; set; } public bool originSync { get; set; } public bool done { get; set; } public bool interrupted { get; set; } public bool retryRequested { get; set; } public bool deleteRequested { get; set; } public long received { get; set; } public long total { get; set; } }
     public class DeletedSignature { public long size { get; set; } public double modified { get; set; } }
     public class DeletedFile { public string name { get; set; } public long size { get; set; } public double modified { get; set; } public List<DeletedSignature> signatures { get; set; } }
     public class GitHubRelease { public string tag_name { get; set; } public GitHubReleaseAsset[] assets { get; set; } }
     public class GitHubReleaseAsset { public string name { get; set; } public string browser_download_url { get; set; } public string digest { get; set; } }
     public class LocalFile { public string name; public string path; public long size; public long modified; public long created; public string signature; }
     public enum Choice { Local, Cloud, Both }
+    public sealed class TransferCancelledException : Exception { public TransferCancelledException() : base("Transferencia cancelada por el usuario.") { } }
 
     internal static class Program
     {
@@ -259,7 +260,6 @@ namespace PygoraTray
             http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
             IntPtr h = ui.Handle;
             menu.Items.Add("Abrir Pygora", null, delegate { OpenPage(); });
-            menu.Items.Add(versionItem);
             folderItem.Click += delegate { OpenDestinationFolder(); };
             menu.Items.Add(folderItem);
             menu.Items.Add(statusItem);
@@ -273,6 +273,7 @@ namespace PygoraTray
                 CheckForUpdates(true);
             };
             menu.Items.Add(updateItem);
+            menu.Items.Add(versionItem);
             logItem.Click += delegate { OpenLog(); };
             menu.Items.Add(logItem);
             menu.Items.Add(new ToolStripSeparator());
@@ -675,9 +676,24 @@ namespace PygoraTray
                 string address = origin.GetLeftPart(UriPartial.Authority) + "/?pygoraCloud=" + Uri.EscapeDataString(cfg.cloudId)
                     + "&pygoraFile=" + Uri.EscapeDataString(name);
                 if (!String.IsNullOrEmpty(transferId)) address += "&pygoraTransfer=" + Uri.EscapeDataString(transferId);
-                Process.Start(new ProcessStartInfo(address) { UseShellExecute = true });
+                // Launch through the installed Pygora PWA protocol handler. Its
+                // navigate-existing policy reuses the desktop window when present.
+                string route = "web+pygora://open?cloud=" + Uri.EscapeDataString(cfg.cloudId)
+                    + "&file=" + Uri.EscapeDataString(name)
+                    + (String.IsNullOrEmpty(transferId) ? "" : "&transfer=" + Uri.EscapeDataString(transferId));
+                Process.Start(new ProcessStartInfo(route) { UseShellExecute = true });
             }
-            catch (Exception ex) { Status("No se pudo abrir la vista previa: " + ex.Message, true); }
+            catch
+            {
+                try
+                {
+                    Uri origin = new Uri(cfg.serverUrl);
+                    string address = origin.GetLeftPart(UriPartial.Authority) + "/?pygoraCloud=" + Uri.EscapeDataString(cfg.cloudId) + "&pygoraFile=" + Uri.EscapeDataString(name);
+                    if (!String.IsNullOrEmpty(transferId)) address += "&pygoraTransfer=" + Uri.EscapeDataString(transferId);
+                    Process.Start(new ProcessStartInfo(address) { UseShellExecute = true });
+                }
+                catch (Exception ex) { Status("No se pudo abrir la vista previa: " + ex.Message, true); }
+            }
         }
         private void TogglePause() { paused = !paused; pauseItem.Text = paused ? "Reanudar sincronización" : "Pausar sincronización"; Status(paused ? "sincronización pausada" : "sincronización reanudada", true); if (!paused) StartSync(); }
 
@@ -774,7 +790,10 @@ namespace PygoraTray
         private void Sync()
         {
             applyToRemainingConflicts = null;
+            CleanupLegacyPygoraTemps();
             Heartbeat();
+            ProcessTransferCommands();
+            HashSet<string> interruptedDownloads = new HashSet<string>(GetTransferInfo().Where(x => x.interrupted && x.direction == "download" && !x.retryRequested && !x.deleteRequested).Select(x => x.name), StringComparer.OrdinalIgnoreCase);
             List<RemoteFile> remote = GetFiles();
             List<DeletedFile> deletions = json.Deserialize<List<DeletedFile>>(http.GetStringAsync(Api("/api/deletions?cloud=" + Uri.EscapeDataString(cfg.cloudId))).GetAwaiter().GetResult()) ?? new List<DeletedFile>();
             Dictionary<string, DeletedFile> deletedMap = deletions.ToDictionary(x => x.name, StringComparer.OrdinalIgnoreCase);
@@ -799,6 +818,7 @@ namespace PygoraTray
                 if (pendingWizard) break;
                 try
                 {
+                    if (interruptedDownloads.Contains(name)) { failedNames.Add(name); continue; }
                     LocalFile l; RemoteFile r; State prior;
                     bool hasLocal = local.TryGetValue(name, out l), hasRemote = remoteMap.TryGetValue(name, out r), known = old.TryGetValue(name, out prior);
                     if (hasLocal && !hasRemote)
@@ -832,6 +852,7 @@ namespace PygoraTray
                         else if (lc && rc) Resolve(l, r);
                     }
                 }
+                catch (TransferCancelledException) { failedNames.Add(name); }
                 catch (Exception ex) { if (pendingWizard) break; failedNames.Add(name); ReportSyncError(ex); }
             }
 
@@ -885,7 +906,8 @@ namespace PygoraTray
                 // These temporary artifacts must never be synchronized as user files.
                 if (leaf.StartsWith(".traspaso-upload-", StringComparison.OrdinalIgnoreCase)
                     || leaf.EndsWith(".pygora-tmp", StringComparison.OrdinalIgnoreCase)
-                    || Path.GetExtension(leaf).Equals(".tmp", StringComparison.OrdinalIgnoreCase)) continue;
+                    || Path.GetExtension(leaf).Equals(".tmp", StringComparison.OrdinalIgnoreCase)
+                    || leaf.StartsWith("%", StringComparison.Ordinal)) continue;
                 string name = path.Substring(root.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Replace('\\', '/');
                 if (!SafePath(name)) throw new Exception("Nombre no compatible con Windows: " + name);
                 FileInfo f = new FileInfo(path);
@@ -894,6 +916,82 @@ namespace PygoraTray
                 result[name] = new LocalFile { name = name, path = path, size = f.Length, modified = modified, created = created, signature = f.Length + ":" + modified };
             }
             return result;
+        }
+
+        private void CleanupLegacyPygoraTemps()
+        {
+            try
+            {
+                foreach (string path in Directory.GetFiles(cfg.folderPath, "*.pygora-tmp", SearchOption.AllDirectories))
+                {
+                    try { File.Delete(path); }
+                    catch (Exception ex) { Log("No se pudo quitar un temporal antiguo " + path + ": " + ex.Message); }
+                }
+            }
+            catch (Exception ex) { Log("No se pudieron revisar los temporales antiguos: " + ex.Message); }
+        }
+
+        private string MarkedRelativeName(string name)
+        {
+            int slash = name.LastIndexOf('/'); string directory = slash >= 0 ? name.Substring(0, slash + 1) : ""; string leaf = slash >= 0 ? name.Substring(slash + 1) : name;
+            return directory + "%" + leaf;
+        }
+        private string MarkLocalInterrupted(LocalFile file)
+        {
+            string directory = Path.GetDirectoryName(file.path), leaf = Path.GetFileName(file.path), markedLeaf = "%" + leaf;
+            string target = Path.Combine(directory, markedLeaf);
+            if (File.Exists(target))
+            {
+                string extension = Path.GetExtension(leaf), stem = Path.GetFileNameWithoutExtension(leaf);
+                for (int copy = 1; ; copy++) { markedLeaf = "%" + stem + " (" + copy + ")" + extension; target = Path.Combine(directory, markedLeaf); if (!File.Exists(target)) break; }
+            }
+            File.Move(file.path, target);
+            string relativeDirectory = Path.GetDirectoryName(file.name) ?? "";
+            return String.IsNullOrEmpty(relativeDirectory) ? markedLeaf : relativeDirectory.Replace('\\', '/') + "/" + markedLeaf;
+        }
+        private List<TransferInfo> GetTransferInfo()
+        {
+            try { return json.Deserialize<List<TransferInfo>>(http.GetStringAsync(Api("/api/transfers?cloud=" + Uri.EscapeDataString(cfg.cloudId))).GetAwaiter().GetResult()) ?? new List<TransferInfo>(); }
+            catch { return new List<TransferInfo>(); }
+        }
+        private void AcknowledgeTransferCommand(TransferInfo item, bool retryRequested)
+        {
+            using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, Api("/api/clouds/" + Uri.EscapeDataString(cfg.cloudId) + "/transfers/ack")))
+            {
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", cfg.token);
+                req.Content = new StringContent(json.Serialize(new { name = item.name, direction = item.direction, retryRequested = retryRequested }), Encoding.UTF8, "application/json");
+                using (HttpResponseMessage response = http.SendAsync(req).GetAwaiter().GetResult()) response.EnsureSuccessStatusCode();
+            }
+        }
+        private void ProcessTransferCommands()
+        {
+            HashSet<string> usedNames = new HashSet<string>(GetFiles().Select(x => x.name), StringComparer.OrdinalIgnoreCase);
+            foreach (TransferInfo item in GetTransferInfo().Where(x => x.interrupted && (x.retryRequested || x.deleteRequested)))
+            {
+                string markedName = String.IsNullOrWhiteSpace(item.markedName) ? MarkedRelativeName(item.name) : item.markedName;
+                string markedPath = Path.Combine(cfg.folderPath, markedName.Replace('/', Path.DirectorySeparatorChar));
+                string originalPath = Path.Combine(cfg.folderPath, item.name.Replace('/', Path.DirectorySeparatorChar));
+                if (item.direction == "upload" && item.deleteRequested)
+                {
+                    if (File.Exists(markedPath)) File.Delete(markedPath);
+                    AcknowledgeTransferCommand(item, false);
+                }
+                else if (item.retryRequested)
+                {
+                    if (item.direction == "upload" && File.Exists(markedPath))
+                    {
+                        string retryName = item.name, retryPath = originalPath;
+                        if (File.Exists(originalPath) || usedNames.Contains(retryName))
+                        {
+                            int slash = retryName.LastIndexOf('/'); string folder = slash >= 0 ? retryName.Substring(0, slash + 1) : ""; string leaf = slash >= 0 ? retryName.Substring(slash + 1) : retryName;
+                            string extension = Path.GetExtension(leaf), stem = Path.GetFileNameWithoutExtension(leaf);
+                            for (int copy = 1; ; copy++) { retryName = folder + stem + " (" + copy + ")" + extension; retryPath = Path.Combine(cfg.folderPath, retryName.Replace('/', Path.DirectorySeparatorChar)); if (!File.Exists(retryPath) && !usedNames.Contains(retryName)) break; }
+                        }
+                        Directory.CreateDirectory(Path.GetDirectoryName(retryPath)); File.Move(markedPath, retryPath); usedNames.Add(retryName);
+                    }
+                    AcknowledgeTransferCommand(item, true);
+                }
+            }
         }
 
         private List<RemoteFile> GetFiles() { return json.Deserialize<List<RemoteFile>>(http.GetStringAsync(Api("/api/files?cloud=" + Uri.EscapeDataString(cfg.cloudId))).GetAwaiter().GetResult()) ?? new List<RemoteFile>(); }
@@ -942,7 +1040,7 @@ namespace PygoraTray
             }
             protected override async Task SerializeToStreamAsync(Stream target, TransportContext context)
             {
-                byte[] buffer = new byte[256 * 1024]; long sent = 0; DateTime last = DateTime.MinValue; int read;
+                byte[] buffer = new byte[1024 * 1024]; long sent = 0; DateTime last = DateTime.MinValue; int read;
                 while ((read = await source.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
                 {
                     await target.WriteAsync(buffer, 0, read).ConfigureAwait(false); sent += read;
@@ -953,10 +1051,10 @@ namespace PygoraTray
             protected override bool TryComputeLength(out long value) { value = length; return true; }
         }
 
-        private void ReportTransferProgress(string name, string direction, long transferred, long total, bool done = false, bool cancelled = false)
+        private bool ReportTransferProgress(string name, string direction, long transferred, long total, bool done = false, bool cancelled = false, string markedName = null, bool force = false)
         {
-            if (cfg == null || String.IsNullOrWhiteSpace(cfg.cloudId) || String.IsNullOrWhiteSpace(cfg.token)) return;
-            if (!done && !cancelled && (DateTime.UtcNow - lastTransferReport).TotalMilliseconds < 900) return;
+            if (cfg == null || String.IsNullOrWhiteSpace(cfg.cloudId) || String.IsNullOrWhiteSpace(cfg.token)) return false;
+            if (!force && !done && !cancelled && (DateTime.UtcNow - lastTransferReport).TotalMilliseconds < 900) return false;
             lastTransferReport = DateTime.UtcNow;
             try
             {
@@ -964,11 +1062,16 @@ namespace PygoraTray
                 using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, url))
                 {
                     req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", cfg.token);
-                    req.Content = new StringContent(json.Serialize(new { name = name, direction = direction, received = transferred, total = total, done = done, cancelled = cancelled }), Encoding.UTF8, "application/json");
-                    using (HttpResponseMessage response = http.SendAsync(req).GetAwaiter().GetResult()) { }
+                    req.Content = new StringContent(json.Serialize(new { name = name, direction = direction, received = transferred, total = total, done = done, cancelled = cancelled, markedName = markedName }), Encoding.UTF8, "application/json");
+                    using (HttpResponseMessage response = http.SendAsync(req).GetAwaiter().GetResult())
+                    {
+                        if (!response.IsSuccessStatusCode) return false;
+                        Dictionary<string, object> data = json.Deserialize<Dictionary<string, object>>(response.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+                        object requested; return data != null && data.TryGetValue("cancelRequested", out requested) && requested is bool && (bool)requested;
+                    }
                 }
             }
-            catch { }
+            catch { return false; }
         }
 
         private void Upload(LocalFile file, bool replace)
@@ -1011,6 +1114,7 @@ namespace PygoraTray
                 }
                 catch (HttpRequestException ex)
                 {
+                    if (ContainsTransferCancellation(ex) || ReportTransferProgress(file.name, "upload", 0, file.size, false, false, null, true)) { string markedName = MarkLocalInterrupted(file); ReportTransferProgress(file.name, "upload", 0, file.size, false, true, markedName); CloseDownloadProgress(); Status("Subida cancelada · “" + Path.GetFileName(file.name) + "” quedó marcada para reintentar.", false); return; }
                     if (pendingWizard) { ReportTransferProgress(file.name, "upload", 0, file.size, false, true); CloseDownloadProgress(); return; }
                     if (!replace && ex.Message.IndexOf("409", StringComparison.OrdinalIgnoreCase) >= 0 && RemoteAlreadyHas(file))
                     {
@@ -1023,6 +1127,12 @@ namespace PygoraTray
                 }
                 catch (Exception ex)
                 {
+                    if (ContainsTransferCancellation(ex) || ReportTransferProgress(file.name, "upload", 0, file.size, false, false, null, true))
+                    {
+                        string markedName = MarkLocalInterrupted(file);
+                        ReportTransferProgress(file.name, "upload", 0, file.size, false, true, markedName);
+                        CloseDownloadProgress(); Status("Subida cancelada · “" + Path.GetFileName(file.name) + "” quedó marcada para reintentar.", false); return;
+                    }
                     if (pendingWizard) { ReportTransferProgress(file.name, "upload", 0, file.size, false, true); CloseDownloadProgress(); return; }
                     if (!IsRetryableTransferError(ex) || attempt >= 4) { ReportTransferProgress(file.name, "upload", 0, file.size, false, true); CloseDownloadProgress(); throw; }
                     Status("Conexión interrumpida al subir " + Path.GetFileName(file.name) + "; reintentando…", false);
@@ -1035,7 +1145,7 @@ namespace PygoraTray
         {
             string target = Path.Combine(cfg.folderPath, file.name.Replace('/', Path.DirectorySeparatorChar));
             Directory.CreateDirectory(Path.GetDirectoryName(target));
-            string temp = target + ".pygora-tmp";
+            string temp = target + ".tmp";
             for (int attempt = 1; ; attempt++)
             {
                 long expected = -1;
@@ -1050,7 +1160,7 @@ namespace PygoraTray
                         using (Stream input = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
                         using (FileStream output = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024, true))
                         {
-                            byte[] buffer = new byte[256 * 1024];
+                            byte[] buffer = new byte[1024 * 1024];
                             long copied = 0;
                             DateTime lastUpdate = DateTime.MinValue;
                             int read;
@@ -1077,6 +1187,7 @@ namespace PygoraTray
                 catch (Exception ex)
                 {
                     try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                    if (ContainsTransferCancellation(ex) || ReportTransferProgress(file.name, "download", 0, expected, false, false, null, true)) { ReportTransferProgress(file.name, "download", 0, expected, false, true); CloseDownloadProgress(); Status("Descarga cancelada · “" + Path.GetFileName(file.name) + "” quedó marcada para reintentar.", false); return; }
                     if (pendingWizard) { ReportTransferProgress(file.name, "download", 0, expected, false, true); CloseDownloadProgress(); return; }
                     if (!IsRetryableTransferError(ex) || attempt >= 4) { ReportTransferProgress(file.name, "download", 0, expected, false, true); CloseDownloadProgress(); throw; }
                     ShowDownloadProgress(file.name, 0, -1, true);
@@ -1100,6 +1211,11 @@ namespace PygoraTray
         {
             for (Exception current = ex; current != null; current = current.InnerException)
                 if (current is HttpRequestException || current is IOException || current is WebException || current is System.Net.Sockets.SocketException || current is TaskCanceledException) return true;
+            return false;
+        }
+        private static bool ContainsTransferCancellation(Exception ex)
+        {
+            for (Exception current = ex; current != null; current = current.InnerException) if (current is TransferCancelledException) return true;
             return false;
         }
 
@@ -1156,12 +1272,12 @@ namespace PygoraTray
         }
         private void ShowDownloadProgress(string name, long received, long total, bool retrying)
         {
-            ReportTransferProgress(name, "download", received, total);
+            if (ReportTransferProgress(name, "download", received, total)) throw new TransferCancelledException();
             ShowToast("local", "Descargando · " + (cfg == null ? "Pygora" : cfg.cloudName), name, received, total, false, retrying);
         }
         private void ShowUploadProgress(string name, long sent, long total)
         {
-            ReportTransferProgress(name, "upload", sent, total);
+            if (ReportTransferProgress(name, "upload", sent, total)) throw new TransferCancelledException();
             ShowToast("local", "Subiendo · " + (cfg == null ? "Pygora" : cfg.cloudName), name, sent, total);
         }
         private void FinishLocalToast(string name, string title)
