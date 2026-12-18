@@ -160,6 +160,7 @@ namespace PygoraTray
         public event Action Dismissed;
         public event Action OpenRequested;
         public string TargetName { get; private set; }
+        public bool MessageClickable { get; private set; }
         protected override bool ShowWithoutActivation { get { return true; } }
         protected override CreateParams CreateParams
         {
@@ -189,11 +190,12 @@ namespace PygoraTray
             close.Click += delegate { if (Dismissed != null) Dismissed(); };
             Controls.AddRange(new Control[] { logo, heading, file, progress, percentage, close });
             foreach (Control control in new Control[] { this, logo, heading, file, progress, percentage })
-                control.Click += delegate { if (TargetName != null && OpenRequested != null) OpenRequested(); };
+                control.Click += delegate { if ((TargetName != null || MessageClickable) && OpenRequested != null) OpenRequested(); };
         }
         public void SetProgress(string title, string name, long amount, long total, bool done, bool retrying)
         {
             TargetName = name;
+            MessageClickable = false;
             Cursor = Cursors.Hand;
             heading.Text = title; file.Text = Path.GetFileName(name.Replace('/', Path.DirectorySeparatorChar));
             if (done) { progress.Style = ProgressBarStyle.Continuous; progress.Value = 1000; percentage.Text = "Completado"; }
@@ -205,13 +207,16 @@ namespace PygoraTray
             }
             else { progress.Style = ProgressBarStyle.Marquee; percentage.Text = retrying ? "Reintentando…" : "En curso…"; }
         }
-        public void SetMessage(string title, string message)
+        public void SetMessage(string title, string message, bool clickable = false)
         {
             TargetName = null;
+            MessageClickable = clickable;
+            Cursor = clickable ? Cursors.Hand : Cursors.Default;
             heading.Text = title;
             file.SetBounds(54, 34, 288, 65);
             file.AutoEllipsis = true;
             file.Text = message;
+            foreach (Control control in new Control[] { this, heading, file, progress, percentage }) control.Cursor = clickable ? Cursors.Hand : Cursors.Default;
             progress.Visible = false;
             percentage.Visible = false;
         }
@@ -244,13 +249,16 @@ namespace PygoraTray
         private int pendingTransfers;
         private Choice? applyToRemainingConflicts;
         private Config cfg;
-        private bool busy, paused, exiting;
+        private volatile bool busy, paused, exiting;
         private volatile bool pendingWizard;
         private DateTime lastBeat = DateTime.MinValue;
         private DateTime nextUpdateCheck = DateTime.MinValue;
-        private bool updateCheckBusy;
+        private volatile bool updateCheckBusy;
+        private volatile bool automaticUpdateCheckBusy;
         private volatile string pendingUpdatePath;
         private volatile bool pendingUpdateLaunchBlocked;
+        private volatile bool pendingUpdateAutoInstall;
+        private long pendingUpdateInstallAfterUtcTicks = Int64.MaxValue;
         private DateTime lastTransferReport = DateTime.MinValue;
 
         public TrayApp()
@@ -268,7 +276,7 @@ namespace PygoraTray
             menu.Items.Add(setupItem);
             updateItem.Click += delegate
             {
-                if (!String.IsNullOrWhiteSpace(pendingUpdatePath)) { pendingUpdateLaunchBlocked = false; StartPendingUpdate(); return; }
+                if (!String.IsNullOrWhiteSpace(pendingUpdatePath)) { RequestPendingUpdateInstall(); return; }
                 if (updateCheckBusy) return;
                 CheckForUpdates(true);
             };
@@ -291,8 +299,8 @@ namespace PygoraTray
             {
                 PollIncomingTransfers();
                 if (!busy && File.Exists(Path.Combine(dir, "update.request"))) { ExitThread(); return; }
-                if (!busy && !pendingUpdateLaunchBlocked && !String.IsNullOrWhiteSpace(pendingUpdatePath)) { StartPendingUpdate(); return; }
-                if (!busy && !updateCheckBusy && IsUpdateCheckWindow(DateTime.Now) && DateTime.UtcNow >= nextUpdateCheck) CheckForUpdates(false);
+                if (!busy && !updateCheckBusy && !pendingUpdateLaunchBlocked && pendingUpdateAutoInstall && !String.IsNullOrWhiteSpace(pendingUpdatePath) && DateTime.UtcNow.Ticks >= Interlocked.Read(ref pendingUpdateInstallAfterUtcTicks)) { StartPendingUpdate(); return; }
+                if (!updateCheckBusy && String.IsNullOrWhiteSpace(pendingUpdatePath) && IsUpdateCheckWindow(DateTime.Now) && DateTime.UtcNow >= nextUpdateCheck) CheckForUpdates(false);
                 StartSync();
             };
             timer.Start();
@@ -496,6 +504,7 @@ namespace PygoraTray
         private void CheckForUpdates(bool manual)
         {
             updateCheckBusy = true;
+            if (!manual) automaticUpdateCheckBusy = true;
             if (manual) updateItem.Text = "Buscando actualización…";
             nextUpdateCheck = NextUpdateCheckUtc(DateTime.Now);
             Task.Run(async delegate
@@ -521,7 +530,6 @@ namespace PygoraTray
                         GitHubReleaseAsset[] assets = release.assets ?? new GitHubReleaseAsset[0];
                         GitHubReleaseAsset binary = assets.FirstOrDefault(x => String.Equals(x.name, "PygoraSyncAgent.exe", StringComparison.OrdinalIgnoreCase));
                         if (binary == null || String.IsNullOrWhiteSpace(binary.browser_download_url)) throw new Exception("El release no contiene PygoraSyncAgent.exe.");
-                        if (!manual) Status("Hay una actualización del sincronizador; se instalará ahora…", true);
                         string downloaded = Path.Combine(dir, "PygoraSyncAgent-update-" + latest + ".exe");
                         using (HttpResponseMessage download = await http.GetAsync(binary.browser_download_url, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false))
                         {
@@ -550,12 +558,11 @@ namespace PygoraTray
                         }
                         pendingUpdatePath = downloaded;
                         pendingUpdateLaunchBlocked = false;
-                        if (manual)
-                        {
-                            SetUpdateMenuText("Instalar actualización · v" + latest);
-                            Status("Actualización v" + latest + " descargada y verificada. Pulsa “Instalar actualización” en el menú.", true);
-                        }
-                        else if (!busy && !exiting) ui.BeginInvoke(new Action(StartPendingUpdate));
+                        pendingUpdateAutoInstall = !manual;
+                        Interlocked.Exchange(ref pendingUpdateInstallAfterUtcTicks, manual ? Int64.MaxValue : DateTime.UtcNow.AddSeconds(10).Ticks);
+                        SetUpdateMenuText("Instalar actualización · v" + latest);
+                        Status("Actualización v" + latest + " descargada y verificada.", false);
+                        ShowToast("update-ready-v" + latest, "Actualización lista · Pygora", "Pulsa aquí para instalar v" + latest, 1, 1, true);
                     }
                 }
                 catch (Exception ex)
@@ -565,7 +572,7 @@ namespace PygoraTray
                     if (manual) SetUpdateMenuText("Buscar actualización");
                     Status("Error al buscar o instalar una actualización; se volverá a intentar.", false);
                 }
-                finally { updateCheckBusy = false; }
+                finally { updateCheckBusy = false; automaticUpdateCheckBusy = false; }
             });
         }
 
@@ -601,6 +608,7 @@ namespace PygoraTray
             {
                 pendingUpdatePath = null;
                 pendingUpdateLaunchBlocked = false;
+                pendingUpdateAutoInstall = false;
                 SetUpdateMenuText("Buscar actualización");
                 Status("Windows o el antivirus quitó el archivo de actualización. El sincronizador sigue en v" + Program.AgentVersion + "; vuelve a buscar la actualización o consulta el registro.", true);
                 return;
@@ -611,11 +619,13 @@ namespace PygoraTray
                 Process.Start(new ProcessStartInfo { FileName = downloaded, Arguments = "--replace \"" + installedExe + "\" " + Process.GetCurrentProcess().Id + " --silent", WorkingDirectory = dir, UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden });
                 pendingUpdatePath = null;
                 pendingUpdateLaunchBlocked = false;
+                pendingUpdateAutoInstall = false;
                 ExitThread();
             }
             catch (Win32Exception ex)
             {
                 pendingUpdateLaunchBlocked = true;
+                pendingUpdateAutoInstall = false;
                 Log("Windows impidió iniciar el actualizador descargado (código " + ex.NativeErrorCode + "): " + ex);
                 SetUpdateMenuText("Reintentar instalación de actualización");
                 Status("Windows o el antivirus bloqueó la actualización. Pygora sigue en v" + Program.AgentVersion + " y continuará sincronizando. Revisa el historial de protección del antivirus; no desactives la protección.", true);
@@ -623,10 +633,25 @@ namespace PygoraTray
             catch (Exception ex)
             {
                 pendingUpdateLaunchBlocked = true;
+                pendingUpdateAutoInstall = false;
                 Log("No se pudo iniciar el actualizador: " + ex);
                 SetUpdateMenuText("Reintentar instalación de actualización");
                 Status("No se pudo iniciar la actualización. Pygora sigue en v" + Program.AgentVersion + " y continuará sincronizando. Consulta el registro para ver el motivo.", true);
             }
+        }
+
+        private void RequestPendingUpdateInstall()
+        {
+            if (String.IsNullOrWhiteSpace(pendingUpdatePath)) return;
+            pendingUpdateLaunchBlocked = false;
+            pendingUpdateAutoInstall = true;
+            Interlocked.Exchange(ref pendingUpdateInstallAfterUtcTicks, DateTime.UtcNow.Ticks);
+            if (busy)
+            {
+                Status("La actualización se instalará al terminar la transferencia actual.", false);
+                return;
+            }
+            StartPendingUpdate();
         }
 
         private void SaveConfig()
@@ -766,7 +791,7 @@ namespace PygoraTray
 
         private void StartSync()
         {
-            if (exiting || paused || busy || cfg == null || String.IsNullOrWhiteSpace(cfg.folderPath) || !Directory.Exists(cfg.folderPath)) return;
+            if (exiting || paused || busy || automaticUpdateCheckBusy || (pendingUpdateAutoInstall && !String.IsNullOrWhiteSpace(pendingUpdatePath)) || cfg == null || String.IsNullOrWhiteSpace(cfg.folderPath) || !Directory.Exists(cfg.folderPath)) return;
             busy = true;
             Task.Run(delegate
             {
@@ -806,16 +831,23 @@ namespace PygoraTray
 
             // Upload local additions and edits before bulk downloads so a newly dropped,
             // small file reaches the cloud without waiting behind the initial download queue.
-            foreach (string name in names.OrderBy(x =>
+            List<string> syncOrder = names.OrderBy(x =>
             {
                 LocalFile localFile; RemoteFile remoteFile; State previous;
                 bool hasLocal = local.TryGetValue(x, out localFile), hasRemote = remoteMap.TryGetValue(x, out remoteFile), known = old.TryGetValue(x, out previous);
                 if (hasLocal && !hasRemote) return 0;
                 if (hasLocal && hasRemote && known && previous.local != localFile.signature) return 0;
                 return 1;
-            }).ThenBy(x => x, StringComparer.OrdinalIgnoreCase))
+            }).ThenBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
+            for (int syncIndex = 0; syncIndex < syncOrder.Count; syncIndex++)
             {
+                string name = syncOrder[syncIndex];
                 if (pendingWizard) break;
+                if (pendingUpdateAutoInstall && !String.IsNullOrWhiteSpace(pendingUpdatePath))
+                {
+                    for (int remaining = syncIndex; remaining < syncOrder.Count; remaining++) failedNames.Add(syncOrder[remaining]);
+                    break;
+                }
                 try
                 {
                     if (interruptedDownloads.Contains(name)) { failedNames.Add(name); continue; }
@@ -858,7 +890,7 @@ namespace PygoraTray
 
             if (pendingWizard) return;
 
-            SyncFolders();
+            if (!pendingUpdateAutoInstall || String.IsNullOrWhiteSpace(pendingUpdatePath)) SyncFolders();
             remote = GetFiles();
             local = Scan();
             HashSet<string> localNames = new HashSet<string>(local.Keys, StringComparer.OrdinalIgnoreCase);
@@ -1241,6 +1273,8 @@ namespace PygoraTray
         }
         private void ShowToast(string key, string title, string name, long amount, long total, bool done = false, bool retrying = false)
         {
+            bool updateNotification = key.StartsWith("update-ready-");
+            bool messageNotification = key.StartsWith("status-") || updateNotification;
             OnUi(delegate
             {
                 if (dismissedToasts.Contains(key)) return;
@@ -1252,19 +1286,20 @@ namespace PygoraTray
                     toast.Dismissed += delegate { RemoveToast(key, true); };
                     toast.OpenRequested += delegate
                     {
-                        OpenPreviewPage(toast.TargetName, key.StartsWith("incoming:") ? key : null);
+                        if (updateNotification) RequestPendingUpdateInstall();
+                        else OpenPreviewPage(toast.TargetName, key.StartsWith("incoming:") ? key : null);
                     };
-                    if (key.StartsWith("status-")) toast.SetMessage(title, name);
+                    if (messageNotification) toast.SetMessage(title, name, updateNotification);
                     else toast.SetProgress(title, name, amount, total, done, retrying);
                     PlaceToasts(); toast.ShowBanner(); System.Media.SystemSounds.Asterisk.Play();
                 }
-                else if (key.StartsWith("status-")) toast.SetMessage(title, name);
+                else if (messageNotification) toast.SetMessage(title, name, updateNotification);
                 else toast.SetProgress(title, name, amount, total, done, retrying);
                 if (done)
                 {
                     toast.Tag = "done";
                     TransferToast completedToast = toast;
-                    System.Windows.Forms.Timer delay = new System.Windows.Forms.Timer { Interval = key.StartsWith("status-") ? 4500 : 15000 };
+                    System.Windows.Forms.Timer delay = new System.Windows.Forms.Timer { Interval = key.StartsWith("status-") ? 4500 : (updateNotification ? 20000 : 15000) };
                     delay.Tick += delegate { delay.Stop(); delay.Dispose(); TransferToast current; if (transferToasts.TryGetValue(key, out current) && current == completedToast) RemoveToast(key, false); };
                     delay.Start();
                 }
@@ -1421,7 +1456,7 @@ namespace PygoraTray
             Status("No se restauró “" + Path.GetFileName(file.name) + "” porque se quitó de la carpeta.", false);
             return true;
         }
-        private static double RemoteModified(RemoteFile f) { return f.modifiedAt > 0 ? f.modifiedAt : f.uploadedAt; }
+        private static double RemoteModified(RemoteFile f) { return f.modifiedAt > 0 ? f.modifiedAt : f.createdAt; }
         private static string RemoteSig(RemoteFile f) { return f.size + ":" + Math.Round(RemoteModified(f)); }
         private static string EncodeId(string name) { return Convert.ToBase64String(Encoding.UTF8.GetBytes(name)).TrimEnd('=').Replace('+', '-').Replace('/', '_'); }
         private static bool SafePath(string name)
